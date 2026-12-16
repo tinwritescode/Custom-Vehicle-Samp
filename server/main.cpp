@@ -80,10 +80,7 @@ static int OmpDefaultPort() {
 }
 
 static std::string OmpBindAddress() {
-    if (!g_ompCore) return {};
-    StringView bind = g_ompCore->getConfig().getString("network.bind");
-    if (bind.empty()) return {};
-    return std::string(bind.data(), bind.size());
+    return "127.0.0.1"; // Clients use the authenticated site or game relay.
 }
 
 class CVSComponent final

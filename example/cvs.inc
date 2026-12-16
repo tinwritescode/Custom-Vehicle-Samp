@@ -23,7 +23,7 @@ native CVS_ToggleModelsPanel(const playerName[]);
 #endif
 
 static gCVS_VehModel[MAX_VEHICLES + 1];
-static gCVS_PlayerName[MAX_PLAYERS][MAX_PLAYER_NAME];
+static gCVS_PlayerName[MAX_PLAYERS][MAX_PLAYER_NAME + 1];
 static gCVS_Timer = -1;
 
 forward CVS_SyncTimer();
@@ -66,7 +66,7 @@ public CVS_SyncTimer()
 
 stock CVS_StartPlayerDownload(playerid)
 {
-    GetPlayerName(playerid, gCVS_PlayerName[playerid], MAX_PLAYER_NAME);
+    GetPlayerName(playerid, gCVS_PlayerName[playerid], MAX_PLAYER_NAME + 1);
     CVS_BeginDownload(gCVS_PlayerName[playerid]);
     if (CVS_ModelCount() <= 0)
     {
@@ -89,7 +89,7 @@ stock CVS_ShowModelsPanel(playerid)
     {
         return CVS_ToggleModelsPanel(gCVS_PlayerName[playerid]);
     }
-    new name[MAX_PLAYER_NAME];
+    new name[MAX_PLAYER_NAME + 1];
     GetPlayerName(playerid, name, sizeof(name));
     return CVS_ToggleModelsPanel(name);
 }
@@ -98,17 +98,7 @@ stock CVS_Start(port = 0)
 {
     if (gCVS_Timer != -1) KillTimer(gCVS_Timer);
     gCVS_Timer = SetTimer("CVS_SyncTimer", CVS_SYNC_INTERVAL, true);
-    if (port <= 0)
-    {
-        #if defined _INC_open_mp
-            port = GetConsoleVarAsInt("network.port");
-            if (port <= 0) port = GetConsoleVarAsInt("port");
-        #elseif defined GetConsoleVarAsInt
-            port = GetConsoleVarAsInt("port");
-        #else
-            port = GetServerVarAsInt("port");
-        #endif
-    }
+    // The open.mp component resolves network.port when port is zero.
     return CVS_Init(port);
 }
 

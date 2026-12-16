@@ -126,7 +126,7 @@ static float g_kbps = 0.0f;
 static std::atomic<bool> g_showModelsPanel{ false };
 static int g_modelsScroll = 0;
 static int g_lastPanelSeq = 0;
-static bool g_modelsDirty = true;
+static std::atomic<bool> g_modelsDirty{true};
 static int g_panelX = 0, g_panelY = 0, g_panelW = 0, g_panelH = 0;
 static bool g_closeHover = false;
 static WNDPROC g_origWndProc = nullptr;
@@ -204,7 +204,7 @@ static unsigned Crc32(const std::string& s) {
 }
 
 static bool SafeName(const std::string& s) {
-    if (s.empty() || s.size() > 64 || s.find("..") != std::string::npos) return false;
+    if (s.empty() || !isalnum((unsigned char)s.front()) || s.size() > 64 || s.find("..") != std::string::npos) return false;
     for (char c : s) {
         if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return false;
     }
@@ -260,7 +260,9 @@ static bool Fetch(const std::string& path, const std::function<bool(const char*,
             ok = true;
             static char buf[32768];
             DWORD got = 0;
-            while (WinHttpReadData(r, buf, sizeof buf, &got) && got > 0) {
+            while (true) {
+                if (!WinHttpReadData(r, buf, sizeof buf, &got)) { ok = false; break; }
+                if (!got) break;
                 if (!sink(buf, got, total)) { ok = false; break; }
             }
         }
@@ -273,7 +275,11 @@ static bool Fetch(const std::string& path, const std::function<bool(const char*,
 
 static bool FetchString(const std::string& path, std::string& out) {
     out.clear();
-    return Fetch(path, [&](const char* d, DWORD n, DWORD) { out.append(d, n); return true; });
+    return Fetch(path, [&](const char* d, DWORD n, DWORD) {
+        if (out.size() + n > 262144) return false;
+        out.append(d, n);
+        return true;
+    });
 }
 
 static void WriteCacheMeta(const std::string& name, unsigned size, unsigned crc) {
@@ -363,14 +369,14 @@ static bool PostProgress(int phase, float kbps) {
     return false;
 }
 
-static bool DownloadFile(int idx, const std::string& name, unsigned size, unsigned crc, unsigned long long& totalDownloaded) {
+static bool DownloadFile(int idx, const std::string& name, unsigned size, unsigned crc, std::atomic<unsigned long long>& totalDownloaded) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         std::string tmp = g_cache + name + ".part";
         FILE* f = fopen(tmp.c_str(), "wb");
         if (!f) return false;
         { std::lock_guard<std::mutex> lk(g_mu); g_items[idx].status = 1; g_items[idx].done = 0; }
         bool ok = Fetch("/files/" + name, [&](const char* d, DWORD n, DWORD) {
-            if (fwrite(d, 1, n, f) != n) return false;
+            if (n > size - g_items[idx].done || fwrite(d, 1, n, f) != n) return false;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_items[idx].done += n;
@@ -380,8 +386,7 @@ static bool DownloadFile(int idx, const std::string& name, unsigned size, unsign
         });
         fclose(f);
         if (ok && CacheValid(name + ".part", size, crc, false)) {
-            DeleteFileA((g_cache + name).c_str());
-            MoveFileA(tmp.c_str(), (g_cache + name).c_str());
+            if (!MoveFileExA(tmp.c_str(), (g_cache + name).c_str(), MOVEFILE_REPLACE_EXISTING)) continue;
             WriteCacheMeta(name, size, crc);
             return true;
         }
@@ -427,12 +432,12 @@ static void EnsureEndSceneHook();
 static DWORD WINAPI WorkerThread(LPVOID) {
     if (!g_playerName.empty()) {
         std::string conn;
-        while (true) {
+        for (int attempt = 0; attempt < 12; ++attempt) {
             if (FetchString("/connect?n=" + g_playerName, conn) && !conn.empty() && conn[0] == '1') break;
-            Sleep(50);
+            Sleep(500);
         }
         EnsureEndSceneHook();
-        LogMsg("OnPlayerConnect signaled by server, starting manifest fetch");
+        LogMsg("Starting manifest fetch");
     }
 
     std::string manifest;
@@ -474,7 +479,11 @@ static DWORD WINAPI WorkerThread(LPVOID) {
                 m.fwY = (float)atof(p[18].c_str()); m.fwZ = (float)atof(p[19].c_str());
                 m.rwY = (float)atof(p[20].c_str()); m.rwZ = (float)atof(p[21].c_str());
             }
-            if (SafeName(m.dff) && SafeName(m.txd)) models.push_back(m);
+            if (m.id >= 30001 && m.id <= 35000 && m.base >= 400 && m.base <= 611 &&
+                m.sz1 && m.sz2 && m.sz1 <= 33554432 && m.sz2 <= 33554432 && m.sz3 <= 33554432 &&
+                SafeName(m.dff) && SafeName(m.txd) && m.dff.size() > 4 && m.txd.size() > 4 &&
+                m.dff.substr(m.dff.size()-4) == ".dff" && m.txd.substr(m.txd.size()-4) == ".txd" &&
+                (m.ifp.empty() || (m.ifp.size() > 4 && m.ifp.substr(m.ifp.size()-4) == ".ifp"))) models.push_back(m);
         }
     }
 
@@ -510,7 +519,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
 
     bool anyFail = false;
     DWORD dlStart = GetTickCount();
-    unsigned long long dlBytes = 0;
+    std::atomic<unsigned long long> dlBytes{0};
     std::atomic<bool> dlActive{ needDownload };
     std::thread progThread;
     if (needDownload) {
@@ -568,7 +577,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
         std::string text;
         std::string vpath = g_playerName.empty() ? "/vehicles" : ("/vehicles?n=" + g_playerName);
         if (FetchString(vpath, text)) ParseVehicles(text);
-        Sleep(200);
+        Sleep(500);
     }
     return 0;
 }
@@ -1033,6 +1042,12 @@ static void ProcessVehicles() {
         int idx = (int)((v - objs) / Addr::VehicleSize);
         bool keep = idx >= 0 && idx < size && !(flags[idx] & 0x80) && flags[idx] == it->second.flag &&
                     *(void**)(v + Addr::OffRwObject) == it->second.clump;
+        if (keep && std::none_of(vehs.begin(), vehs.end(), [&](const VehEnt& e) {
+            return e.vid == it->second.vid && e.custom == it->second.custom;
+        })) {
+            RebuildVehicle(v, g_loaded.at(it->second.custom).base, nullptr);
+            keep = false;
+        }
         if (keep) ++it;
         else {
             g_vehIfpBlock.erase(v);
@@ -1786,6 +1801,21 @@ static bool ParseCmdLine() {
         else if (tok[i] == "-p") g_port = atoi(tok[i + 1].c_str());
         else if (tok[i] == "-n") g_playerName = tok[i + 1];
     }
+    {
+        const char* endpoint = getenv("GTAVLC_CVS_HTTP");
+        if (endpoint && *endpoint) {
+            std::string value(endpoint);
+            const size_t sep = value.rfind(':');
+            if (sep != std::string::npos && sep > 0) {
+                g_host = value.substr(0, sep);
+                g_port = atoi(value.c_str() + sep + 1);
+            }
+        }
+    }
+    {
+        const char* player = getenv("GTAVLC_CVS_PLAYER");
+        if (player && *player) g_playerName = player;
+    }
     return !g_host.empty() && g_port > 0 && g_port < 65536;
 }
 
@@ -1794,7 +1824,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     std::string base = up ? std::string(up) + "\\Documents\\GTA San Andreas User Files\\SAMP\\cvs_cache\\" : ".\\cvs_cache\\";
     MakeDirs(base);
     g_logPath = base + "vehskin.log";
-    LogMsg("InitThread started, cmd=%s", GetCommandLineA());
+    LogMsg("InitThread started");
     if (!ParseCmdLine()) {
         LogMsg("ParseCmdLine failed (missing -h or -p)");
         return 0;
@@ -1802,7 +1832,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     LogMsg("Target server: %s:%d", g_host.c_str(), g_port);
     std::string hostSafe = g_host;
     for (char& c : hostSafe) if (!isalnum((unsigned char)c) && c != '.') c = '_';
-    g_cache = base + hostSafe + "_" + std::to_string(g_port) + "\\";
+    g_cache = getenv("GTAVLC_CVS_HTTP") ? base + "gtavlc\\" : base + hostSafe + "_" + std::to_string(g_port) + "\\";
 
     while (!*(void**)Addr::DevicePtr) Sleep(200);
     Sleep(500);

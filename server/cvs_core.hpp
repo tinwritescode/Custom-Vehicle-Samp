@@ -37,6 +37,8 @@ typedef int SOCKET;
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
@@ -136,7 +138,7 @@ static unsigned Crc32(const std::string& s) {
 }
 
 static bool SafeName(const std::string& s) {
-    if (s.empty() || s.size() > 64 || s.find("..") != std::string::npos) return false;
+    if (s.empty() || !isalnum((unsigned char)s.front()) || s.size() > 64 || s.find("..") != std::string::npos) return false;
     for (char c : s) {
         if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return false;
     }
@@ -149,9 +151,13 @@ static bool ReadFileAll(const std::string& path, std::string& out) {
     char buf[65536];
     size_t n;
     out.clear();
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        if (out.size() + n > 33554432) { fclose(f); return false; }
+        out.append(buf, n);
+    }
+    bool ok = !ferror(f) && !out.empty();
     fclose(f);
-    return !out.empty();
+    return ok;
 }
 
 static std::string GetStr(AMX* amx, cell param) {
@@ -232,13 +238,21 @@ static bool FindFile(const std::string& name, std::string& data) {
     return false;
 }
 
-static void HandleProgress(const std::string& req, const std::string& body) {
-    std::string pname;
-    size_t q = req.find("?n=");
-    if (q != std::string::npos) {
-        size_t amp = req.find('&', q + 3);
-        pname = (amp == std::string::npos) ? req.substr(q + 3) : req.substr(q + 3, amp - (q + 3));
+static std::string PlayerName(const std::string& path) {
+    size_t q = path.find("?n=");
+    if (q == std::string::npos) return {};
+    std::string out;
+    for (size_t i = q + 3; i < path.size() && path[i] != '&'; i++) {
+        if (path[i] == '%' && i + 2 < path.size() && isxdigit(path[i+1]) && isxdigit(path[i+2])) {
+            out += (char)strtol(path.substr(i+1, 2).c_str(), nullptr, 16);
+            i += 2;
+        } else out += path[i];
     }
+    return out;
+}
+
+static void HandleProgress(const std::string& req, const std::string& body) {
+    std::string pname = PlayerName(req);
     if (pname.empty() || pname.size() > 32) return;
 
     PlayerProgress pr;
@@ -252,6 +266,7 @@ static void HandleProgress(const std::string& req, const std::string& body) {
     if (nl != std::string::npos) pr.rows = body.substr(nl + 1);
 
     std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_connectedPlayers.count(pname)) return;
     pr.notifiedDone = false;
     g_progress[pname] = std::move(pr);
 }
@@ -271,6 +286,11 @@ static void Handle(SOCKET c) {
     if (n > 0) {
         buf[n] = 0;
         std::string req(buf, n);
+        while (req.size() < sizeof buf && req.find("\r\n\r\n") == std::string::npos) {
+            n = recv(c, buf, sizeof buf - 1, 0);
+            if (n <= 0) break;
+            req.append(buf, n);
+        }
         std::string method, path;
         size_t sp1 = req.find(' ');
         if (sp1 != std::string::npos) {
@@ -281,16 +301,15 @@ static void Handle(SOCKET c) {
         if (method == "GET" && path == "/manifest") {
             Respond(c, 200, "text/plain", BuildManifest());
         } else if (method == "GET" && path.compare(0, 8, "/connect") == 0) {
-            std::string pname;
-            size_t q = path.find("?n=");
-            if (q != std::string::npos) pname = path.substr(q + 3);
-            std::lock_guard<std::mutex> lk(g_mu);
-            bool ready = !pname.empty() && g_connectedPlayers.count(pname) > 0;
+            std::string pname = PlayerName(path);
+            bool ready;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                ready = !pname.empty() && g_connectedPlayers.count(pname) > 0;
+            }
             Respond(c, 200, "text/plain", ready ? "1" : "0");
         } else if (method == "GET" && path.compare(0, 9, "/vehicles") == 0) {
-            std::string pname;
-            size_t q = path.find("?n=");
-            if (q != std::string::npos) pname = path.substr(q + 3);
+            std::string pname = PlayerName(path);
             Respond(c, 200, "text/plain", BuildVehicles(pname));
         } else if (method == "GET" && path.compare(0, 7, "/files/") == 0) {
             std::string name = path.substr(7);
@@ -325,6 +344,8 @@ static void Handle(SOCKET c) {
 }
 
 static void AcceptLoop() {
+    // Join all in-flight responses before unloading the component. Bound memory for large DFFs.
+    std::vector<std::future<void>> workers;
     while (g_run) {
         fd_set fds;
         FD_ZERO(&fds);
@@ -334,7 +355,16 @@ static void AcceptLoop() {
         if (r <= 0) continue;
         SOCKET c = accept(g_listen, nullptr, nullptr);
         if (c == INVALID_SOCKET) continue;
-        std::thread(Handle, c).detach();
+        for (auto it = workers.begin(); it != workers.end();) {
+            if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) it = workers.erase(it);
+            else ++it;
+        }
+        if (workers.size() >= 8) {
+            Respond(c, 503, "text/plain", "busy");
+            closesocket(c);
+            continue;
+        }
+        workers.emplace_back(std::async(std::launch::async, Handle, c));
     }
 }
 
@@ -470,7 +500,7 @@ static cell AMX_NATIVE_CALL n_CVS_AddModel(AMX* amx, cell* p) {
     int base = (int)p[2];
     std::string dff = GetStr(amx, p[3]);
     std::string txd = GetStr(amx, p[4]);
-    if (id < 20001 || id > 30000 || base < 400 || base > 611) return 0;
+    if (id < 30001 || id > 35000 || base < 400 || base > 611) return 0;
     if (!SafeName(dff) || !SafeName(txd) || dff == txd) return 0;
     Model m;
     m.id = id;
@@ -602,7 +632,7 @@ static bool LoadModelFromIni(int id, const std::string& dir, Model& m) {
             else if (k == "rearwheeloffsetz") m.rwZ = (float)atof(v.c_str());
         }
     }
-    if (m.id < 20001 || m.id > 30000 || m.base < 400 || m.base > 611) return false;
+    if (m.id < 30001 || m.id > 35000 || m.base < 400 || m.base > 611) return false;
     if (!SafeName(m.dff) || !SafeName(m.txd) || m.dff == m.txd) return false;
     if (!ReadFileAll(dir + "/" + m.dff, m.dffData) || !ReadFileAll(dir + "/" + m.txd, m.txdData)) {
         Log(" [CVS] Model %d skipped, file not found in %s: %s / %s", id, dir.c_str(), m.dff.c_str(), m.txd.c_str());
@@ -629,7 +659,7 @@ static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         if (fd.cFileName[0] == '.') continue;
         int id = atoi(fd.cFileName);
-        if (id < 20001 || id > 30000) continue;
+        if (id < 30001 || id > 35000) continue;
         Model m;
         if (!LoadModelFromIni(id, std::string("models/") + fd.cFileName, m)) continue;
         std::lock_guard<std::mutex> lk(g_mu);
@@ -649,7 +679,7 @@ static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
         struct stat st{};
         if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
         int id = atoi(ent->d_name);
-        if (id < 20001 || id > 30000) continue;
+        if (id < 30001 || id > 35000) continue;
         Model m;
         if (!LoadModelFromIni(id, dir, m)) continue;
         std::lock_guard<std::mutex> lk(g_mu);
