@@ -36,13 +36,18 @@ typedef int SOCKET;
 #define MSG_NOSIGNAL 0
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -51,6 +56,28 @@ typedef int SOCKET;
 #include "sdk/amx/amx.h"
 
 namespace cvs {
+
+// Custom model ID range: 20001..30000 (upstream CVS) + 30001..35000 (GTAVLC vehicle skins).
+static constexpr int CVS_MIN_CUSTOM_ID = 20001;
+static constexpr int CVS_MAX_CUSTOM_ID = 35000;
+
+// Hard asset size ceilings matching protocol.json CVS_MAX_ASSET_BYTES (32 MB) so malformed/unbounded
+// files cannot OOM the server or clients; oversized desktop-only assets log a diagnostic warning.
+static constexpr size_t CVS_MAX_DFF_BYTES = 32u * 1024u * 1024u;
+static constexpr size_t CVS_MAX_TXD_BYTES = 16u * 1024u * 1024u;
+static constexpr size_t CVS_MAX_IFP_BYTES = 4u * 1024u * 1024u;
+static constexpr size_t CVS_WARN_DFF_BYTES = 8u * 1024u * 1024u;
+static constexpr size_t CVS_WARN_TXD_BYTES = 4u * 1024u * 1024u;
+static constexpr size_t CVS_MAX_INI_BYTES = 64u * 1024u;
+
+// Bound concurrent HTTP workers to prevent FD/RAM exhaustion and join cleanly on component unload.
+static constexpr size_t CVS_MAX_ACTIVE_HANDLERS = 32;
+static constexpr int CVS_RECV_TIMEOUT_SEC = 8;
+static constexpr int CVS_SEND_TIMEOUT_SEC = 30;
+
+inline bool IsValidCustomId(int id) {
+    return id >= CVS_MIN_CUSTOM_ID && id <= CVS_MAX_CUSTOM_ID;
+}
 
 using LogFn = void (*)(const char* msg);
 using DefaultPortFn = int (*)();
@@ -63,9 +90,9 @@ struct Model {
     std::string dff;
     std::string txd;
     std::string ifp;
-    std::string dffData;
-    std::string txdData;
-    std::string ifpData;
+    std::shared_ptr<const std::string> dffData;
+    std::shared_ptr<const std::string> txdData;
+    std::shared_ptr<const std::string> ifpData;
     unsigned dffCrc = 0;
     unsigned txdCrc = 0;
     unsigned ifpCrc = 0;
@@ -136,22 +163,125 @@ static unsigned Crc32(const std::string& s) {
 }
 
 static bool SafeName(const std::string& s) {
-    if (s.empty() || s.size() > 64 || s.find("..") != std::string::npos) return false;
+    if (s.empty() || !isalnum((unsigned char)s.front()) || s.size() > 64 || s.find("..") != std::string::npos) return false;
     for (char c : s) {
         if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return false;
     }
     return true;
 }
 
-static bool ReadFileAll(const std::string& path, std::string& out) {
+static bool ReadFileAll(const std::string& path, std::string& out, size_t maxBytes = CVS_MAX_DFF_BYTES, bool* tooLarge = nullptr) {
+    if (tooLarge) *tooLarge = false;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
     char buf[65536];
     size_t n;
     out.clear();
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        if (maxBytes > 0 && out.size() + n > maxBytes) {
+            if (tooLarge) *tooLarge = true;
+            out.clear();
+            fclose(f);
+            return false;
+        }
+        out.append(buf, n);
+    }
+    bool ok = !ferror(f) && !out.empty();
     fclose(f);
-    return !out.empty();
+    return ok;
+}
+
+static std::string ToLowerAscii(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back((char)tolower(c));
+    return out;
+}
+
+static std::string ExtractHeader(const std::string& req, size_t hdrEnd, const char* headerName) {
+    std::string needle = "\r\n" + ToLowerAscii(headerName) + ":";
+    std::string lowerHdr = ToLowerAscii(req.substr(0, hdrEnd));
+    size_t pos = lowerHdr.find(needle);
+    if (pos == std::string::npos) return "";
+    size_t valStart = pos + needle.size();
+    while (valStart < hdrEnd && (req[valStart] == ' ' || req[valStart] == '\t')) valStart++;
+    size_t valEnd = req.find("\r\n", valStart);
+    if (valEnd == std::string::npos || valEnd > hdrEnd) valEnd = hdrEnd;
+    while (valEnd > valStart && (req[valEnd - 1] == ' ' || req[valEnd - 1] == '\t')) valEnd--;
+    return req.substr(valStart, valEnd - valStart);
+}
+
+static std::string ExtractQueryParam(const std::string& query, const char* key) {
+    if (query.empty()) return "";
+    std::string k = std::string(key) + "=";
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        size_t end = (amp == std::string::npos) ? query.size() : amp;
+        if (end - pos >= k.size() && query.compare(pos, k.size(), k) == 0) {
+            return query.substr(pos + k.size(), end - (pos + k.size()));
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return "";
+}
+
+static bool IsMobileUserAgent(const std::string& ua) {
+    if (ua.empty()) return false;
+    std::string l = ToLowerAscii(ua);
+    return l.find("iphone") != std::string::npos
+        || l.find("ipad") != std::string::npos
+        || l.find("ipod") != std::string::npos
+        || l.find("android") != std::string::npos
+        || l.find("mobile") != std::string::npos
+        || l.find("crios") != std::string::npos
+        || l.find("fxios") != std::string::npos
+        || l.find("edgios") != std::string::npos
+        || l.find("cfnetwork") != std::string::npos;
+}
+
+// Parses RFC 9110 single byte-range header ("bytes=start-end", "bytes=start-", "bytes=-suffix").
+// Returns: 0 = no valid range header, 1 = valid satisfiable range, -1 = unsatisfiable (416).
+static int ParseByteRange(const std::string& rangeHdr, size_t totalSize, size_t& outStart, size_t& outEnd) {
+    if (rangeHdr.empty()) return 0;
+    std::string l = ToLowerAscii(rangeHdr);
+    if (l.compare(0, 6, "bytes=") != 0) return 0;
+    std::string spec = l.substr(6);
+    if (spec.find(',') != std::string::npos) return 0; // multi-range not needed; serve full 200
+    size_t dash = spec.find('-');
+    if (dash == std::string::npos) return 0;
+    if (totalSize == 0) return -1;
+    std::string left = spec.substr(0, dash);
+    std::string right = spec.substr(dash + 1);
+    auto isAllDigits = [](const std::string& s) {
+        if (s.empty()) return false;
+        for (unsigned char c : s) {
+            if (!isdigit(c)) return false;
+        }
+        return true;
+    };
+    if (left.empty()) {
+        if (!isAllDigits(right)) return 0;
+        unsigned long long suffix = strtoull(right.c_str(), nullptr, 10);
+        if (suffix == 0) return -1;
+        outEnd = totalSize - 1;
+        outStart = (suffix >= totalSize) ? 0 : (totalSize - (size_t)suffix);
+        return 1;
+    }
+    if (!isAllDigits(left)) return 0;
+    unsigned long long sVal = strtoull(left.c_str(), nullptr, 10);
+    if (sVal >= totalSize) return -1;
+    outStart = (size_t)sVal;
+    if (right.empty()) {
+        outEnd = totalSize - 1;
+        return 1;
+    }
+    if (!isAllDigits(right)) return 0;
+    unsigned long long eVal = strtoull(right.c_str(), nullptr, 10);
+    if (eVal < sVal) return -1;
+    outEnd = (eVal >= totalSize) ? (totalSize - 1) : (size_t)eVal;
+    return 1;
 }
 
 static std::string GetStr(AMX* amx, cell param) {
@@ -168,35 +298,72 @@ static std::string GetStr(AMX* amx, cell param) {
     return out;
 }
 
-static bool SendAll(SOCKET s, const char* d, int n) {
+static bool SendAll(SOCKET s, const char* d, size_t n) {
     while (n > 0) {
-        int r = send(s, d, n, MSG_NOSIGNAL);
-        if (r <= 0) return false;
+        int chunk = (int)std::min<size_t>(n, 65536u);
+        int r = send(s, d, chunk, MSG_NOSIGNAL);
+        if (r < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (r == 0) return false;
         d += r;
-        n -= r;
+        n -= (size_t)r;
     }
     return true;
 }
 
-static void Respond(SOCKET s, int code, const char* type, const std::string& body) {
-    char head[256];
-    int n = snprintf(head, sizeof head,
-        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
-        code, code == 200 ? "OK" : "Not Found", type, (unsigned)body.size());
-    if (SendAll(s, head, n)) SendAll(s, body.data(), (int)body.size());
+static const char* ReasonPhrase(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 206: return "Partial Content";
+        case 304: return "Not Modified";
+        case 404: return "Not Found";
+        case 416: return "Range Not Satisfiable";
+        case 503: return "Service Unavailable";
+        default:  return "Error";
+    }
 }
 
-static std::string BuildManifest() {
+static void Respond(SOCKET s, int code, const char* type, const char* body, size_t bodyLen, const char* extraHeaders = "", bool headOnly = false) {
+    char head[512];
+    int n = 0;
+    if (code == 304) {
+        n = snprintf(head, sizeof head,
+            "HTTP/1.1 304 Not Modified\r\n%sConnection: close\r\n\r\n",
+            extraHeaders ? extraHeaders : "");
+    } else {
+        n = snprintf(head, sizeof head,
+            "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\n%sConnection: close\r\n\r\n",
+            code, ReasonPhrase(code), type, (unsigned)bodyLen, extraHeaders ? extraHeaders : "");
+    }
+    if (n <= 0 || (size_t)n >= sizeof head) return;
+    if (SendAll(s, head, (size_t)n) && !headOnly && code != 304 && body && bodyLen > 0) {
+        SendAll(s, body, bodyLen);
+    }
+}
+
+static void Respond(SOCKET s, int code, const char* type, const std::string& body, const char* extraHeaders = "", bool headOnly = false) {
+    Respond(s, code, type, body.data(), body.size(), extraHeaders, headOnly);
+}
+
+static std::string BuildManifest(size_t maxCombinedBytes = 0) {
     std::string out;
     char line[768];
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& kv : g_models) {
         const Model& m = kv.second;
+        size_t dffSz = m.dffData ? m.dffData->size() : 0;
+        size_t txdSz = m.txdData ? m.txdData->size() : 0;
+        size_t ifpSz = m.ifpData ? m.ifpData->size() : 0;
+        if (maxCombinedBytes > 0 && (dffSz + txdSz) > maxCombinedBytes) continue;
         snprintf(line, sizeof line,
                  "M|%d|%d|%s|%s|%u|%u|%u|%u|%s|%u|%u|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f\n",
                  m.id, m.base, m.dff.c_str(), m.txd.c_str(),
-                 (unsigned)m.dffData.size(), (unsigned)m.txdData.size(), m.dffCrc, m.txdCrc,
-                 m.ifp.c_str(), (unsigned)m.ifpData.size(), m.ifpCrc,
+                 (unsigned)dffSz, (unsigned)txdSz, m.dffCrc, m.txdCrc,
+                 m.ifp.c_str(), (unsigned)ifpSz, m.ifpCrc,
                  m.hlX, m.hlY, m.hlZ, m.tlX, m.tlY, m.tlZ, m.fwY, m.fwZ, m.rwY, m.rwZ);
         out += line;
     }
@@ -222,23 +389,39 @@ static std::string BuildVehicles(const std::string& pname) {
     return out;
 }
 
-static bool FindFile(const std::string& name, std::string& data) {
+static bool FindFile(const std::string& name, std::shared_ptr<const std::string>& data, unsigned& crc) {
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& kv : g_models) {
-        if (kv.second.dff == name) { data = kv.second.dffData; return true; }
-        if (kv.second.txd == name) { data = kv.second.txdData; return true; }
-        if (kv.second.ifp == name) { data = kv.second.ifpData; return true; }
+        if (kv.second.dff == name && kv.second.dffData) { data = kv.second.dffData; crc = kv.second.dffCrc; return true; }
+        if (kv.second.txd == name && kv.second.txdData) { data = kv.second.txdData; crc = kv.second.txdCrc; return true; }
+        if (kv.second.ifp == name && kv.second.ifpData) { data = kv.second.ifpData; crc = kv.second.ifpCrc; return true; }
     }
     return false;
 }
 
-static void HandleProgress(const std::string& req, const std::string& body) {
-    std::string pname;
-    size_t q = req.find("?n=");
-    if (q != std::string::npos) {
-        size_t amp = req.find('&', q + 3);
-        pname = (amp == std::string::npos) ? req.substr(q + 3) : req.substr(q + 3, amp - (q + 3));
+static std::string DecodeUrlComponent(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()
+            && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            out += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16);
+            i += 2;
+        } else {
+            out += s[i];
+        }
     }
+    return out;
+}
+
+static std::string PlayerName(const std::string& path) {
+    size_t q = path.find('?');
+    if (q == std::string::npos) return {};
+    return DecodeUrlComponent(ExtractQueryParam(path.substr(q + 1), "n"));
+}
+
+static void HandleProgress(const std::string& req, const std::string& body) {
+    std::string pname = PlayerName(req);
     if (pname.empty() || pname.size() > 32) return;
 
     PlayerProgress pr;
@@ -252,25 +435,35 @@ static void HandleProgress(const std::string& req, const std::string& body) {
     if (nl != std::string::npos) pr.rows = body.substr(nl + 1);
 
     std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_connectedPlayers.count(pname)) return;
     pr.notifiedDone = false;
     g_progress[pname] = std::move(pr);
 }
 
 static void Handle(SOCKET c) {
 #ifdef _WIN32
-    DWORD to = 8000;
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
-    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof to);
+    DWORD rcvTo = (DWORD)(CVS_RECV_TIMEOUT_SEC * 1000);
+    DWORD sndTo = (DWORD)(CVS_SEND_TIMEOUT_SEC * 1000);
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTo, sizeof rcvTo);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sndTo, sizeof sndTo);
 #else
-    timeval to{8, 0};
-    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
-    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
+    timeval rcvTo{CVS_RECV_TIMEOUT_SEC, 0};
+    timeval sndTo{CVS_SEND_TIMEOUT_SEC, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rcvTo, sizeof rcvTo);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &sndTo, sizeof sndTo);
 #endif
     char buf[8192];
     int n = recv(c, buf, sizeof buf - 1, 0);
     if (n > 0) {
         buf[n] = 0;
-        std::string req(buf, n);
+        std::string req(buf, (size_t)n);
+        while (req.size() < sizeof buf && req.find("\r\n\r\n") == std::string::npos) {
+            n = recv(c, buf, sizeof buf - 1, 0);
+            if (n <= 0) break;
+            req.append(buf, (size_t)n);
+        }
+        size_t hdrEnd = req.find("\r\n\r\n");
+        size_t hdrBound = (hdrEnd == std::string::npos) ? req.size() : hdrEnd;
         std::string method, path;
         size_t sp1 = req.find(' ');
         if (sp1 != std::string::npos) {
@@ -278,46 +471,101 @@ static void Handle(SOCKET c) {
             size_t sp2 = req.find(' ', sp1 + 1);
             if (sp2 != std::string::npos) path = req.substr(sp1 + 1, sp2 - sp1 - 1);
         }
-        if (method == "GET" && path == "/manifest") {
-            Respond(c, 200, "text/plain", BuildManifest());
-        } else if (method == "GET" && path.compare(0, 8, "/connect") == 0) {
-            std::string pname;
-            size_t q = path.find("?n=");
-            if (q != std::string::npos) pname = path.substr(q + 3);
-            std::lock_guard<std::mutex> lk(g_mu);
-            bool ready = !pname.empty() && g_connectedPlayers.count(pname) > 0;
+        std::string route = path;
+        std::string query;
+        size_t qpos = path.find('?');
+        if (qpos != std::string::npos) {
+            route = path.substr(0, qpos);
+            query = path.substr(qpos + 1);
+        }
+        bool isGet = (method == "GET");
+        bool isHead = (method == "HEAD");
+        if ((isGet || isHead) && route == "/manifest") {
+            // Match gtavlc-web /cvs/manifest policy: iOS/mobile clients receive an empty manifest unless
+            // ?cvs=1 or ?force=1 is explicitly set, preventing desktop multi-MB DFF/TXD OOM on mobile.
+            std::string tier = ToLowerAscii(ExtractQueryParam(query, "tier"));
+            std::string force = ExtractQueryParam(query, "force");
+            std::string cvsOpt = ExtractQueryParam(query, "cvs");
+            std::string ua = ExtractHeader(req, hdrBound, "User-Agent");
+            bool bypassMobile = (cvsOpt == "1" || force == "1");
+            bool blockMobile = !bypassMobile && (tier == "ios" || tier == "mobile" || IsMobileUserAgent(ua));
+            if (blockMobile) {
+                Respond(c, 200, "text/plain", "", 0, "Cache-Control: no-store\r\nVary: User-Agent\r\n", isHead);
+            } else {
+                size_t maxCombined = 0;
+                std::string maxParam = ExtractQueryParam(query, "max_bytes");
+                if (!maxParam.empty()) {
+                    unsigned long long parsed = strtoull(maxParam.c_str(), nullptr, 10);
+                    if (parsed > 0) maxCombined = (size_t)parsed;
+                }
+                std::string body = BuildManifest(maxCombined);
+                Respond(c, 200, "text/plain", body, "Cache-Control: no-cache\r\nVary: User-Agent\r\n", isHead);
+            }
+        } else if (isGet && route == "/connect") {
+            std::string pname = PlayerName(path);
+            bool ready = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                ready = !pname.empty() && g_connectedPlayers.count(pname) > 0;
+            }
             Respond(c, 200, "text/plain", ready ? "1" : "0");
-        } else if (method == "GET" && path.compare(0, 9, "/vehicles") == 0) {
-            std::string pname;
-            size_t q = path.find("?n=");
-            if (q != std::string::npos) pname = path.substr(q + 3);
+        } else if (isGet && route == "/vehicles") {
+            std::string pname = PlayerName(path);
             Respond(c, 200, "text/plain", BuildVehicles(pname));
-        } else if (method == "GET" && path.compare(0, 7, "/files/") == 0) {
-            std::string name = path.substr(7);
-            std::string data;
-            if (SafeName(name) && FindFile(name, data)) Respond(c, 200, "application/octet-stream", data);
-            else Respond(c, 404, "text/plain", "");
-        } else if (method == "POST" && path.compare(0, 9, "/progress") == 0) {
-            size_t hdrEnd = req.find("\r\n\r\n");
+        } else if ((isGet || isHead) && route.compare(0, 7, "/files/") == 0) {
+            std::string name = route.substr(7);
+            std::shared_ptr<const std::string> data;
+            unsigned crc = 0;
+            if (SafeName(name) && FindFile(name, data, crc) && data) {
+                char etag[24];
+                snprintf(etag, sizeof etag, "\"%08x\"", crc);
+                std::string inm = ExtractHeader(req, hdrBound, "If-None-Match");
+                char commonHdr[256];
+                snprintf(commonHdr, sizeof commonHdr,
+                    "Accept-Ranges: bytes\r\nCache-Control: public, max-age=31536000, immutable\r\nETag: %s\r\n",
+                    etag);
+                if (!inm.empty() && (inm == etag || inm == "*" || inm == std::string("W/") + etag)) {
+                    Respond(c, 304, "application/octet-stream", "", 0, commonHdr, true);
+                } else {
+                    std::string rangeHdr = ExtractHeader(req, hdrBound, "Range");
+                    size_t rStart = 0, rEnd = 0;
+                    int rStatus = ParseByteRange(rangeHdr, data->size(), rStart, rEnd);
+                    if (rStatus == -1) {
+                        char errHdr[320];
+                        snprintf(errHdr, sizeof errHdr, "%sContent-Range: bytes */%u\r\n", commonHdr, (unsigned)data->size());
+                        Respond(c, 416, "text/plain", "", 0, errHdr, true);
+                    } else if (rStatus == 1) {
+                        size_t sliceLen = rEnd - rStart + 1;
+                        char rangeRespHdr[320];
+                        snprintf(rangeRespHdr, sizeof rangeRespHdr, "%sContent-Range: bytes %u-%u/%u\r\n",
+                            commonHdr, (unsigned)rStart, (unsigned)rEnd, (unsigned)data->size());
+                        Respond(c, 206, "application/octet-stream", data->data() + rStart, sliceLen, rangeRespHdr, isHead);
+                    } else {
+                        Respond(c, 200, "application/octet-stream", data->data(), data->size(), commonHdr, isHead);
+                    }
+                }
+            } else {
+                Respond(c, 404, "text/plain", "", 0, "", isHead);
+            }
+        } else if (method == "POST" && route == "/progress") {
             if (hdrEnd != std::string::npos) {
                 size_t cl = 0;
-                size_t clPos = req.find("Content-Length:");
-                if (clPos == std::string::npos) clPos = req.find("content-length:");
-                if (clPos != std::string::npos && clPos < hdrEnd) {
-                    cl = (size_t)atoi(req.c_str() + clPos + 15);
+                std::string clVal = ExtractHeader(req, hdrEnd, "Content-Length");
+                if (!clVal.empty()) {
+                    cl = (size_t)atoi(clVal.c_str());
                     if (cl > 65536) cl = 65536;
                 }
                 while (req.size() < hdrEnd + 4 + cl) {
                     int m = recv(c, buf, sizeof buf - 1, 0);
                     if (m <= 0) break;
-                    req.append(buf, m);
+                    req.append(buf, (size_t)m);
                 }
             }
             std::string body = (hdrEnd != std::string::npos) ? req.substr(hdrEnd + 4) : "";
             HandleProgress(path, body);
             Respond(c, 200, "text/plain", "OK");
         } else {
-            Respond(c, 404, "text/plain", "");
+            Respond(c, 404, "text/plain", "", 0, "", isHead);
         }
     }
     shutdown(c, SD_BOTH);
@@ -325,6 +573,8 @@ static void Handle(SOCKET c) {
 }
 
 static void AcceptLoop() {
+    // Join all in-flight responses before unloading the component and bound concurrent handlers.
+    std::vector<std::future<void>> workers;
     while (g_run) {
         fd_set fds;
         FD_ZERO(&fds);
@@ -334,7 +584,23 @@ static void AcceptLoop() {
         if (r <= 0) continue;
         SOCKET c = accept(g_listen, nullptr, nullptr);
         if (c == INVALID_SOCKET) continue;
-        std::thread(Handle, c).detach();
+        for (auto it = workers.begin(); it != workers.end();) {
+            if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) it = workers.erase(it);
+            else ++it;
+        }
+        if (workers.size() >= CVS_MAX_ACTIVE_HANDLERS) {
+            Respond(c, 503, "text/plain", "Busy");
+            shutdown(c, SD_BOTH);
+            closesocket(c);
+            continue;
+        }
+        try {
+            workers.emplace_back(std::async(std::launch::async, Handle, c));
+        } catch (...) {
+            Respond(c, 503, "text/plain", "Busy");
+            shutdown(c, SD_BOTH);
+            closesocket(c);
+        }
     }
 }
 
@@ -470,19 +736,34 @@ static cell AMX_NATIVE_CALL n_CVS_AddModel(AMX* amx, cell* p) {
     int base = (int)p[2];
     std::string dff = GetStr(amx, p[3]);
     std::string txd = GetStr(amx, p[4]);
-    if (id < 20001 || id > 30000 || base < 400 || base > 611) return 0;
+    if (!IsValidCustomId(id) || base < 400 || base > 611) return 0;
     if (!SafeName(dff) || !SafeName(txd) || dff == txd) return 0;
     Model m;
     m.id = id;
     m.base = base;
     m.dff = dff;
     m.txd = txd;
-    if (!ReadFileAll("models/" + dff, m.dffData) || !ReadFileAll("models/" + txd, m.txdData)) {
-        Log(" [CVS] Model %d skipped, file not found in models/: %s / %s", id, dff.c_str(), txd.c_str());
+    std::string dffBuf, txdBuf;
+    bool dffTooBig = false, txdTooBig = false;
+    if (!ReadFileAll("models/" + dff, dffBuf, CVS_MAX_DFF_BYTES, &dffTooBig)
+        || !ReadFileAll("models/" + txd, txdBuf, CVS_MAX_TXD_BYTES, &txdTooBig)) {
+        if (dffTooBig || txdTooBig) {
+            Log(" [CVS] Model %d rejected, asset exceeds safety limit (max DFF=%uMB, TXD=%uMB): %s / %s",
+                id, (unsigned)(CVS_MAX_DFF_BYTES / (1024u * 1024u)), (unsigned)(CVS_MAX_TXD_BYTES / (1024u * 1024u)),
+                dff.c_str(), txd.c_str());
+        } else {
+            Log(" [CVS] Model %d skipped, file not found in models/: %s / %s", id, dff.c_str(), txd.c_str());
+        }
         return 0;
     }
-    m.dffCrc = Crc32(m.dffData);
-    m.txdCrc = Crc32(m.txdData);
+    if (dffBuf.size() > CVS_WARN_DFF_BYTES || txdBuf.size() > CVS_WARN_TXD_BYTES) {
+        Log(" [CVS] Warning: model %d is oversized for mobile/iOS (DFF=%.2fMB, TXD=%.2fMB); served to desktop only",
+            id, (double)dffBuf.size() / 1048576.0, (double)txdBuf.size() / 1048576.0);
+    }
+    m.dffCrc = Crc32(dffBuf);
+    m.txdCrc = Crc32(txdBuf);
+    m.dffData = std::make_shared<std::string>(std::move(dffBuf));
+    m.txdData = std::make_shared<std::string>(std::move(txdBuf));
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_models.count(id)) return 0;
     g_models[id] = std::move(m);
@@ -539,16 +820,18 @@ static cell AMX_NATIVE_CALL n_CVS_SetModelAnim(AMX* amx, cell* p) {
     std::string ifp = GetStr(amx, p[2]);
     if (!SafeName(ifp)) return 0;
     std::string data;
-    if (!ReadFileAll("models/" + ifp, data)) {
-        Log(" [CVS] Anim %d skipped, file not found in models/: %s", id, ifp.c_str());
+    bool tooBig = false;
+    if (!ReadFileAll("models/" + ifp, data, CVS_MAX_IFP_BYTES, &tooBig)) {
+        Log(" [CVS] Anim %d skipped (%s): %s", id, tooBig ? "exceeds size limit" : "file not found in models/", ifp.c_str());
         return 0;
     }
     unsigned crc = Crc32(data);
+    auto shared = std::make_shared<std::string>(std::move(data));
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_models.find(id);
     if (it == g_models.end()) return 0;
     it->second.ifp = ifp;
-    it->second.ifpData = std::move(data);
+    it->second.ifpData = std::move(shared);
     it->second.ifpCrc = crc;
     return 1;
 }
@@ -562,7 +845,7 @@ static std::string TrimStr(const std::string& s) {
 
 static bool LoadModelFromIni(int id, const std::string& dir, Model& m) {
     std::string ini;
-    if (!ReadFileAll(dir + "/model.ini", ini)) return false;
+    if (!ReadFileAll(dir + "/model.ini", ini, CVS_MAX_INI_BYTES)) return false;
     m = Model{};
     m.id = id;
     std::string sec;
@@ -602,17 +885,37 @@ static bool LoadModelFromIni(int id, const std::string& dir, Model& m) {
             else if (k == "rearwheeloffsetz") m.rwZ = (float)atof(v.c_str());
         }
     }
-    if (m.id < 20001 || m.id > 30000 || m.base < 400 || m.base > 611) return false;
+    if (!IsValidCustomId(m.id) || m.base < 400 || m.base > 611) return false;
     if (!SafeName(m.dff) || !SafeName(m.txd) || m.dff == m.txd) return false;
-    if (!ReadFileAll(dir + "/" + m.dff, m.dffData) || !ReadFileAll(dir + "/" + m.txd, m.txdData)) {
-        Log(" [CVS] Model %d skipped, file not found in %s: %s / %s", id, dir.c_str(), m.dff.c_str(), m.txd.c_str());
+    std::string dffBuf, txdBuf;
+    bool dffTooBig = false, txdTooBig = false;
+    if (!ReadFileAll(dir + "/" + m.dff, dffBuf, CVS_MAX_DFF_BYTES, &dffTooBig)
+        || !ReadFileAll(dir + "/" + m.txd, txdBuf, CVS_MAX_TXD_BYTES, &txdTooBig)) {
+        if (dffTooBig || txdTooBig) {
+            Log(" [CVS] Model %d rejected in %s, asset exceeds safety limit (max DFF=%uMB, TXD=%uMB): %s / %s",
+                id, dir.c_str(), (unsigned)(CVS_MAX_DFF_BYTES / (1024u * 1024u)),
+                (unsigned)(CVS_MAX_TXD_BYTES / (1024u * 1024u)), m.dff.c_str(), m.txd.c_str());
+        } else {
+            Log(" [CVS] Model %d skipped, file not found in %s: %s / %s", id, dir.c_str(), m.dff.c_str(), m.txd.c_str());
+        }
         return false;
     }
-    m.dffCrc = Crc32(m.dffData);
-    m.txdCrc = Crc32(m.txdData);
+    if (dffBuf.size() > CVS_WARN_DFF_BYTES || txdBuf.size() > CVS_WARN_TXD_BYTES) {
+        Log(" [CVS] Warning: model %d (%s) is oversized for mobile/iOS (DFF=%.2fMB, TXD=%.2fMB); served to desktop only",
+            id, dir.c_str(), (double)dffBuf.size() / 1048576.0, (double)txdBuf.size() / 1048576.0);
+    }
+    m.dffCrc = Crc32(dffBuf);
+    m.txdCrc = Crc32(txdBuf);
+    m.dffData = std::make_shared<std::string>(std::move(dffBuf));
+    m.txdData = std::make_shared<std::string>(std::move(txdBuf));
     if (!m.ifp.empty() && SafeName(m.ifp)) {
-        if (ReadFileAll(dir + "/" + m.ifp, m.ifpData)) m.ifpCrc = Crc32(m.ifpData);
-        else m.ifp.clear();
+        std::string ifpBuf;
+        if (ReadFileAll(dir + "/" + m.ifp, ifpBuf, CVS_MAX_IFP_BYTES)) {
+            m.ifpCrc = Crc32(ifpBuf);
+            m.ifpData = std::make_shared<std::string>(std::move(ifpBuf));
+        } else {
+            m.ifp.clear();
+        }
     }
     return true;
 }
@@ -629,7 +932,7 @@ static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         if (fd.cFileName[0] == '.') continue;
         int id = atoi(fd.cFileName);
-        if (id < 20001 || id > 30000) continue;
+        if (!IsValidCustomId(id)) continue;
         Model m;
         if (!LoadModelFromIni(id, std::string("models/") + fd.cFileName, m)) continue;
         std::lock_guard<std::mutex> lk(g_mu);
@@ -649,7 +952,7 @@ static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
         struct stat st{};
         if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
         int id = atoi(ent->d_name);
-        if (id < 20001 || id > 30000) continue;
+        if (!IsValidCustomId(id)) continue;
         Model m;
         if (!LoadModelFromIni(id, dir, m)) continue;
         std::lock_guard<std::mutex> lk(g_mu);
